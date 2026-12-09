@@ -120,8 +120,10 @@ class Config(dict):
         """
         lock_state = self._get_lock_state()
         self.unlock()
-        yield
-        self._set_lock_state(lock_state)
+        try:
+            yield
+        finally:
+            self._set_lock_state(lock_state)
 
     @contextlib.contextmanager
     def values_unlocked(self):
@@ -133,8 +135,10 @@ class Config(dict):
         lock_state = self._get_lock_state()
         self.unlock()
         self.lock_keys()
-        yield
-        self._set_lock_state(lock_state)
+        try:
+            yield
+        finally:
+            self._set_lock_state(lock_state)
 
     def lock_keys(self):
         """
