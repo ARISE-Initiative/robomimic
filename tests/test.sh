@@ -1,5 +1,7 @@
 #!/bin/bash
 
+echo "running tests for config..."
+python test_config.py
 echo "running tests for bc..."
 python test_bc.py
 echo "running tests for hbc..."
