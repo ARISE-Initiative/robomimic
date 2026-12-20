@@ -103,7 +103,7 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
     # hack that is necessary for robosuite tasks for deterministic action playback
     obs = env.reset_to(state_dict)
 
-    results = {}
+    success = False
     video_count = 0  # video frame counter
     total_reward = 0.
     traj = dict(actions=[], rewards=[], dones=[], states=[], initial_state_dict=state_dict)
@@ -111,17 +111,14 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
         # store observations too
         traj.update(dict(obs=[], next_obs=[]))
     try:
-        for step_i in range(horizon):
+        for _ in range(horizon):
 
             # get action from policy
             act = policy(ob=obs)
 
             # play action
             next_obs, r, done, _ = env.step(act)
-
-            # compute reward
-            total_reward += r
-            success = env.is_success()["task"]
+            step_success = env.is_success()["task"]
 
             # visualization
             if render:
@@ -136,6 +133,8 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
                 video_count += 1
 
             # collect transition
+            success = step_success
+            total_reward += r
             traj["actions"].append(act)
             traj["rewards"].append(r)
             traj["dones"].append(done)
@@ -155,7 +154,7 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
     except env.rollout_exceptions as e:
         print("WARNING: got rollout exception {}".format(e))
 
-    stats = dict(Return=total_reward, Horizon=(step_i + 1), Success_Rate=float(success))
+    stats = dict(Return=total_reward, Horizon=len(traj["actions"]), Success_Rate=float(success))
 
     if return_obs:
         # convert list of dict to dict of list for obs dictionaries (for convenient writes to hdf5 dataset)
@@ -227,7 +226,7 @@ def run_trained_agent(args):
         total_samples = 0
 
     rollout_stats = []
-    for i in range(rollout_num_episodes):
+    for _ in range(rollout_num_episodes):
         stats, traj = rollout(
             policy=policy, 
             env=env, 
@@ -240,9 +239,9 @@ def run_trained_agent(args):
         )
         rollout_stats.append(stats)
 
-        if write_dataset:
+        if write_dataset and len(traj["actions"]) > 0:
             # store transitions
-            ep_data_grp = data_grp.create_group("demo_{}".format(i))
+            ep_data_grp = data_grp.create_group("demo_{}".format(len(data_grp)))
             ep_data_grp.create_dataset("actions", data=np.array(traj["actions"]))
             ep_data_grp.create_dataset("states", data=np.array(traj["states"]))
             ep_data_grp.create_dataset("rewards", data=np.array(traj["rewards"]))
@@ -369,4 +368,3 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
     run_trained_agent(args)
-
