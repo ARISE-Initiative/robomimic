@@ -25,6 +25,17 @@ from robomimic.macros import VISUALIZE_RANDOMIZER
 import torchvision.transforms.functional as TVF
 from torchvision.transforms import Lambda, Compose
 
+def _get_pool_class(name):
+    """
+    Look up a feature pooling class by name among the modules in robomimic.models.base_nets.
+    The name can come from a checkpoint config, so it is never evaluated as code.
+    """
+    cls = getattr(BaseNets, name, None) if isinstance(name, str) and name.isidentifier() else None
+    if not (isinstance(cls, type) and issubclass(cls, BaseNets.Module)):
+        raise ValueError(f"Unknown pool_class {name!r}: expected the name of a Module class in robomimic.models.base_nets")
+    return cls
+
+
 """
 ================================================
 Encoder Core Networks (Abstract class)
@@ -103,7 +114,7 @@ class VisualCore(EncoderCore, BaseNets.ConvBase):
 
         # visual backbone
         assert isinstance(backbone_class, str)
-        self.backbone = eval(backbone_class)(**backbone_kwargs)
+        self.backbone = ObsUtils.OBS_ENCODER_BACKBONES[backbone_class](**backbone_kwargs)
 
         assert isinstance(self.backbone, BaseNets.ConvBase)
 
@@ -118,8 +129,9 @@ class VisualCore(EncoderCore, BaseNets.ConvBase):
                 pool_kwargs = dict()
             # extract only relevant kwargs for this specific backbone
             pool_kwargs["input_shape"] = feat_shape
-            pool_kwargs = extract_class_init_kwargs_from_dict(cls=eval(pool_class), dic=pool_kwargs, copy=True)
-            self.pool = eval(pool_class)(**pool_kwargs)
+            pool_cls = _get_pool_class(pool_class)
+            pool_kwargs = extract_class_init_kwargs_from_dict(cls=pool_cls, dic=pool_kwargs, copy=True)
+            self.pool = pool_cls(**pool_kwargs)
             assert isinstance(self.pool, BaseNets.Module)
 
             feat_shape = self.pool.output_shape(feat_shape)
