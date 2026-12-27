@@ -306,7 +306,9 @@ def run_rollout(
         terminate_on_success (bool): if True, terminate episode early as soon as a success is encountered
 
     Returns:
-        results (dict): dictionary containing return, success rate, etc.
+        results (dict): return, completed steps, and success observed during the
+            attempt. Exception_Rate is 1 if a declared rollout exception occurred.
+            An attempt without a completed step has zero return, horizon, and success.
     """
     assert isinstance(policy, RolloutPolicy)
     assert isinstance(env, EnvBase) or isinstance(env, EnvWrapper)
@@ -325,12 +327,12 @@ def run_rollout(
     rews = []
     success = None # success metrics
 
-    end_step = None
+    interrupted = False
 
     video_frames = []
     
     try:
-        for step_i in range(horizon):
+        for _ in range(horizon):
             # get action from policy
             policy_ob = ob_dict
             ac = policy(ob=policy_ob, goal=goal_dict)
@@ -338,11 +340,7 @@ def run_rollout(
             # play action
             ob_dict, r, done, _ = env.step(ac)
 
-            # render to screen
-            if render:
-                env.render(mode="human")
-
-            # compute reward
+            # Record the transition before optional rendering can fail.
             rews.append(r)
 
             cur_success_metrics = env.is_success()
@@ -352,6 +350,9 @@ def run_rollout(
             else:
                 for k in success:
                     success[k] = success[k] | cur_success_metrics[k]
+
+            if render:
+                env.render(mode="human")
 
             # visualization
             if video_writer is not None:
@@ -363,10 +364,10 @@ def run_rollout(
 
             # break if done
             if done or (terminate_on_success and success["task"]):
-                end_step = step_i
                 break
 
     except env.rollout_exceptions as e:
+        interrupted = True
         print("WARNING: got rollout exception {}".format(e))
 
 
@@ -374,11 +375,12 @@ def run_rollout(
         for frame in video_frames:
             video_writer.append_data(frame)
 
-    end_step = end_step or step_i
-    total_reward = np.sum(rews[:end_step + 1])
-    
-    results["Return"] = total_reward
-    results["Horizon"] = end_step + 1
+    if success is None:
+        success = {"task": False}
+
+    results["Return"] = np.sum(rews)
+    results["Horizon"] = len(rews)
+    results["Exception_Rate"] = float(interrupted)
     results["Success_Rate"] = float(success["task"])
 
     # log additional success metrics
@@ -504,8 +506,14 @@ def rollout_with_stats(
             # close this env's video writer (next env has it's own)
             env_video_writer.close()
 
-        # average metric across all episodes
-        rollout_logs = dict((k, [rollout_logs[i][k] for i in range(len(rollout_logs))]) for k in rollout_logs[0])
+        # A first-step interruption cannot report auxiliary success keys.
+        # Count every attempt, even if the first one was interrupted.
+        keys = dict.fromkeys(key for episode in rollout_logs for key in episode)
+        rollout_logs = {
+            key: [episode.get(key, 0.) if key.endswith("_Success_Rate") else episode[key]
+                  for episode in rollout_logs]
+            for key in keys
+        }
         rollout_logs_mean = dict((k, np.mean(v)) for k, v in rollout_logs.items())
         rollout_logs_mean["Time_Episode"] = np.sum(rollout_logs["time"]) / 60. # total time taken for rollouts in minutes
         all_rollout_logs[env_key] = rollout_logs_mean
