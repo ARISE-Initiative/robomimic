@@ -209,12 +209,22 @@ class DiffusionPolicyUNet(PolicyAlgo):
             noisy_actions = self.noise_scheduler.add_noise(
                 actions, noise, timesteps)
             
-            # predict the noise residual
-            noise_pred = self.nets["policy"]["noise_pred_net"](
+            # Match the output parameterization used by the scheduler during rollout.
+            prediction_type = self.noise_scheduler.config.prediction_type
+            if prediction_type == "epsilon":
+                target = noise
+            elif prediction_type == "sample":
+                target = actions
+            elif prediction_type == "v_prediction":
+                target = self.noise_scheduler.get_velocity(actions, noise, timesteps)
+            else:
+                raise ValueError(f"Unsupported diffusion prediction type: {prediction_type}")
+
+            prediction = self.nets["policy"]["noise_pred_net"](
                 noisy_actions, timesteps, global_cond=obs_cond)
             
             # L2 loss
-            loss = F.mse_loss(noise_pred, noise)
+            loss = F.mse_loss(prediction, target)
             
             # logging
             losses = {
