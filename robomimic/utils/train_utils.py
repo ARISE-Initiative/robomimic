@@ -306,7 +306,9 @@ def run_rollout(
         terminate_on_success (bool): if True, terminate episode early as soon as a success is encountered
 
     Returns:
-        results (dict): dictionary containing return, success rate, etc.
+        results (dict): return, completed steps, and success observed during the
+            attempt. Exception_Rate is 1 if a declared rollout exception occurred.
+            An attempt without a completed step has zero return, horizon, and success.
     """
     assert isinstance(policy, RolloutPolicy)
     assert isinstance(env, EnvBase) or isinstance(env, EnvWrapper)
@@ -325,12 +327,12 @@ def run_rollout(
     rews = []
     success = None # success metrics
 
-    end_step = None
+    interrupted = False
 
     video_frames = []
     
     try:
-        for step_i in range(horizon):
+        for _ in range(horizon):
             # get action from policy
             policy_ob = ob_dict
             ac = policy(ob=policy_ob, goal=goal_dict)
@@ -338,11 +340,7 @@ def run_rollout(
             # play action
             ob_dict, r, done, _ = env.step(ac)
 
-            # render to screen
-            if render:
-                env.render(mode="human")
-
-            # compute reward
+            # Record the transition before optional rendering can fail.
             rews.append(r)
 
             cur_success_metrics = env.is_success()
@@ -352,6 +350,9 @@ def run_rollout(
             else:
                 for k in success:
                     success[k] = success[k] | cur_success_metrics[k]
+
+            if render:
+                env.render(mode="human")
 
             # visualization
             if video_writer is not None:
@@ -363,10 +364,10 @@ def run_rollout(
 
             # break if done
             if done or (terminate_on_success and success["task"]):
-                end_step = step_i
                 break
 
     except env.rollout_exceptions as e:
+        interrupted = True
         print("WARNING: got rollout exception {}".format(e))
 
 
@@ -374,11 +375,12 @@ def run_rollout(
         for frame in video_frames:
             video_writer.append_data(frame)
 
-    end_step = end_step or step_i
-    total_reward = np.sum(rews[:end_step + 1])
-    
-    results["Return"] = total_reward
-    results["Horizon"] = end_step + 1
+    if success is None:
+        success = {"task": False}
+
+    results["Return"] = np.sum(rews)
+    results["Horizon"] = len(rews)
+    results["Exception_Rate"] = float(interrupted)
     results["Success_Rate"] = float(success["task"])
 
     # log additional success metrics
@@ -387,6 +389,25 @@ def run_rollout(
             results["{}_Success_Rate".format(k)] = float(success[k])
 
     return results
+
+
+class _RolloutVideoWriter:
+    """Open the output only on the first frame, even when reusing an epoch path."""
+
+    def __init__(self, path):
+        self.path = path
+        self.writer = None
+        self.num_frames = 0
+
+    def append_data(self, frame):
+        if self.writer is None:
+            self.writer = imageio.get_writer(self.path, fps=20)
+        self.writer.append_data(frame)
+        self.num_frames += 1
+
+    def close(self):
+        if self.writer is not None:
+            self.writer.close()
 
 
 def rollout_with_stats(
@@ -440,7 +461,7 @@ def rollout_with_stats(
         all_rollout_logs (dict): dictionary of rollout statistics (e.g. return, success rate, ...) 
             averaged across all rollouts 
 
-        video_paths (dict): path to rollout videos for each environment
+        video_paths (dict): video paths for environments that contributed at least one frame
     """
     assert isinstance(policy, RolloutPolicy)
 
@@ -448,25 +469,16 @@ def rollout_with_stats(
 
     # handle paths and create writers for video writing
     assert (video_path is None) or (video_dir is None), "rollout_with_stats: can't specify both video path and dir"
-    write_video = (video_path is not None) or (video_dir is not None)
     video_paths = OrderedDict()
-    video_writers = OrderedDict()
-    if video_path is not None:
-        # a single video is written for all envs
-        video_paths = { k : video_path for k in envs }
-        video_writer = imageio.get_writer(video_path, fps=20)
-        video_writers = { k : video_writer for k in envs }
-    if video_dir is not None:
-        # video is written per env
-        video_str = "_epoch_{}.mp4".format(epoch) if epoch is not None else ".mp4" 
-        video_paths = { k : os.path.join(video_dir, "{}{}".format(k, video_str)) for k in envs }
-        video_writers = { k : imageio.get_writer(video_paths[k], fps=20) for k in envs }
+    shared_writer = _RolloutVideoWriter(video_path) if video_path is not None else None
 
     for env_key, env in envs.items():
-        env_video_writer = None
-        if write_video:
-            print("video writes to " + video_paths[env_key])
-            env_video_writer = video_writers[env_key]
+        env_video_writer = shared_writer
+        if video_dir is not None:
+            suffix = "_epoch_{}.mp4".format(epoch) if epoch is not None else ".mp4"
+            env_video_writer = _RolloutVideoWriter(os.path.join(video_dir, "{}{}".format(env_key, suffix)))
+        if env_video_writer is not None:
+            frames_before = env_video_writer.num_frames
 
         env_name = env.name
 
@@ -500,19 +512,27 @@ def rollout_with_stats(
                 print("Episode {}, horizon={}, num_success={}".format(ep_i + 1, horizon, num_success))
                 print(json.dumps(rollout_info, sort_keys=True, indent=4))
 
+        # A shared video can contain frames from earlier environments only.
+        if env_video_writer is not None and env_video_writer.num_frames > frames_before:
+            video_paths[env_key] = env_video_writer.path
+            print("video writes to " + str(env_video_writer.path))
         if video_dir is not None:
-            # close this env's video writer (next env has it's own)
             env_video_writer.close()
 
-        # average metric across all episodes
-        rollout_logs = dict((k, [rollout_logs[i][k] for i in range(len(rollout_logs))]) for k in rollout_logs[0])
+        # A first-step interruption cannot report auxiliary success keys.
+        # Count every attempt, even if the first one was interrupted.
+        keys = dict.fromkeys(key for episode in rollout_logs for key in episode)
+        rollout_logs = {
+            key: [episode.get(key, 0.) if key.endswith("_Success_Rate") else episode[key]
+                  for episode in rollout_logs]
+            for key in keys
+        }
         rollout_logs_mean = dict((k, np.mean(v)) for k, v in rollout_logs.items())
         rollout_logs_mean["Time_Episode"] = np.sum(rollout_logs["time"]) / 60. # total time taken for rollouts in minutes
         all_rollout_logs[env_key] = rollout_logs_mean
 
-    if video_path is not None:
-        # close video writer that was used for all envs
-        video_writer.close()
+    if shared_writer is not None:
+        shared_writer.close()
 
     return all_rollout_logs, video_paths
 
@@ -560,6 +580,10 @@ def should_save_from_rollout_logs(
     ckpt_reason = None
     for env_name in all_rollout_logs:
         rollout_logs = all_rollout_logs[env_name]
+
+        # Keep failed attempts in the averages, but do not rank an empty batch.
+        if rollout_logs.get("Horizon") == 0:
+            continue
 
         if rollout_logs["Return"] > best_return[env_name]:
             best_return[env_name] = rollout_logs["Return"]
