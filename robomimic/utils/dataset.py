@@ -415,6 +415,11 @@ class SequenceDataset(torch.utils.data.Dataset):
         # check if this key should be in memory
         key_should_be_in_memory = (self.hdf5_cache_mode in ["all", "low_dim"])
         if key_should_be_in_memory:
+            # Dataset keys (including nested action paths) are cached under
+            # their full names, unlike observations in obs and next_obs.
+            if key in self.dataset_keys:
+                return self.hdf5_cache[ep][key]
+
             # if key is an observation, it may not be in memory
             if '/' in key:
                 key1, key2 = key.split('/')
